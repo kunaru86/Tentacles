@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>WebXR Octopus Hands</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background-color: #111;
+            font-family: sans-serif;
+        }
+        #info {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            text-align: center;
+            color: white;
+            background: rgba(0, 0, 0, 0.7);
+            padding: 20px;
+            border-radius: 10px;
+            pointer-events: none;
+            z-index: 10;
+            width: 80%;
+            max-width: 400px;
+        }
+        h1 { margin-top: 0; font-size: 1.5rem; }
+        p { font-size: 0.9rem; line-height: 1.4; color: #ccc; }
+    </style>
+    
+    <!-- Import maps polyfill -->
+    <script async src="https://unpkg.com/es-module-shims@1.8.0/dist/es-module-shims.js"></script>
+    
+    <!-- Three.js Import Map -->
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+    <div id="info">
+        <h1>Octopus Hands AR</h1>
+        <p>Requires a WebXR-compatible headset with Hand Tracking enabled (e.g., Meta Quest).</p>
+        <p>Click "Enter AR" below to start.</p>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { ARButton } from 'three/addons/webxr/ARButton.js';
+
+        // --- Configuration & Constants ---
+        const TENTACLE_SEGMENTS = 15;        // Number of physics nodes per tentacle
+        const TENTACLE_RADIAL_SEGMENTS = 8;  // Mesh resolution around the tube
+        const SEGMENT_LENGTH = 0.025;        // 2.5 cm per segment
+        const BASE_RADIUS = 0.015;           // 1.5 cm thickness at the knuckle
+        const TIP_RADIUS = 0.002;            // 0.2 cm thickness at the tip
+        const GRAVITY = 0.8;                 // Downward pull
+        const FRICTION = 0.85;               // Velocity damping (inertia)
+        const REPULSION_RADIUS = 0.015;      // For self-collision between tentacles
+
+        // --- Procedural Geometry Helpers ---
+        // Creates the initial buffer geometry for a tentacle
+        function createTentacleGeometry(segments, radialSegments) {
+            const geometry = new THREE.BufferGeometry();
+            const vertexCount = (segments + 1) * (radialSegments + 1);
+            
+            geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(vertexCount * 3), 3));
+            geometry.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(vertexCount * 3), 3));
+            geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(vertexCount * 2), 2));
+            
+            const indices = [];
+            for (let i = 0; i < segments; i++) {
+                for (let j = 0; j < radialSegments; j++) {
+                    const a = i * (radialSegments + 1) + (j + 1);
+                    const b = i * (radialSegments + 1) + j;
+                    const c = (i + 1) * (radialSegments + 1) + j;
+                    const d = (i + 1) * (radialSegments + 1) + (j + 1);
+                    indices.push(a, b, d);
+                    indices.push(b, c, d);
+                }
+            }
+            geometry.setIndex(indices);
+            
+            // UVs are static
+            const uvAttribute = geometry.attributes.uv;
+            let vertexIndex = 0;
+            for (let i = 0; i <= segments; i++) {
+                for (let j = 0; j <= radialSegments; j++) {
+                    uvAttribute.setXY(vertexIndex, i / segments, j / radialSegments);
+                    vertexIndex++;
+                }
+            }
+            return geometry;
+        }
+
+        // Updates the vertices of the geometry based on the physics curve
+        function updateTentacleGeometry(geometry, curve, segments, radialSegments, baseRadius, tipRadius) {
+            const frames = curve.computeFrenetFrames(segments, false);
+            const positionAttribute = geometry.attributes.position;
+            const normalAttribute = geometry.attributes.normal;
+            let vertexIndex = 0;
+
+            for (let i = 0; i <= segments; i++) {
+                const u = i / segments;
+                const radius = THREE.MathUtils.lerp(baseRadius, tipRadius, u);
+                const p = curve.getPoint(u);
+                const t = frames.tangents[i];
+                const n = frames.normals[i];
+                const b = frames.binormals[i];
+
+                for (let j = 0; j <= radialSegments; j++) {
+                    const v = j / radialSegments;
+                    const angle = v * Math.PI * 2;
+                    const sin = Math.sin(angle);
+                    const cos = -Math.cos(angle);
+
+                    const normal = new THREE.Vector3();
+                    normal.x = (cos * n.x + sin * b.x);
+                    normal.y = (cos * n.y + sin * b.y);
+                    normal.z = (cos * n.z + sin * b.z);
+                    normal.normalize();
+
+                    positionAttribute.setXYZ(
+                        vertexIndex,
+                        p.x + radius * normal.x,
+                        p.y + radius * normal.y,
+                        p.z + radius * normal.z
+                    );
+                    normalAttribute.setXYZ(vertexIndex, normal.x, normal.y, normal.z);
+                    vertexIndex++;
+                }
+            }
+            positionAttribute.needsUpdate = true;
+            normalAttribute.needsUpdate = true;
+        }
+
+        // --- Tentacle Physics Class ---
+        class Tentacle {
+            constructor(scene, rootJointName, nextJointName) {
+                this.rootJointName = rootJointName;
+                this.nextJointName = nextJointName;
+                this.wasVisible = false;
+                
+                // Initialize physics nodes
+                this.nodes = [];
+                for(let i = 0; i < TENTACLE_SEGMENTS; i++) {
+                    this.nodes.push({
+                        pos: new THREE.Vector3(),
+                        oldPos: new THREE.Vector3(),
+                        isLocked: i < 2 // Lock the first two nodes to the real finger joints
+                    });
+                }
+                
+                this.geometry = createTentacleGeometry(TENTACLE_SEGMENTS - 1, TENTACLE_RADIAL_SEGMENTS);
+                
+                // Slimy, wet octopus skin material
+                this.material = new THREE.MeshPhysicalMaterial({
+                    color: 0x991155,         // Reddish-purple
+                    emissive: 0x220011,
+                    roughness: 0.1,          // Very smooth/wet
+                    metalness: 0.0,
+                    clearcoat: 1.0,          // Shiny slime layer
+                    clearcoatRoughness: 0.2,
+                    side: THREE.DoubleSide
+                });
+                
+                this.mesh = new THREE.Mesh(this.geometry, this.material);
+                this.mesh.frustumCulled = false; // Prevent clipping issues
+                this.mesh.visible = false;
+                scene.add(this.mesh);
+            }
+
+            update(hand, dt) {
+                // Check if hand and required joints are currently tracked
+                if (!hand || !hand.joints || !hand.joints[this.rootJointName] || !hand.joints[this.nextJointName]) {
+                    this.mesh.visible = false;
+                    this.wasVisible = false;
+                    return;
+                }
+
+                const rootJoint = hand.joints[this.rootJointName];
+                const nextJoint = hand.joints[this.nextJointName];
+
+                // Ensure tracking is valid (matrix isn't zeroed out)
+                const rootPos = new THREE.Vector3().setFromMatrixPosition(rootJoint.matrixWorld);
+                if (rootPos.lengthSq() < 0.001) {
+                    this.mesh.visible = false;
+                    this.wasVisible = false;
+                    return;
+                }
+
+                this.mesh.visible = true;
+
+                // Reset physics state if tracking was just regained to prevent violent whipping
+                if (!this.wasVisible) {
+                    for(let i = 0; i < TENTACLE_SEGMENTS; i++) {
+                        this.nodes[i].pos.copy(rootPos);
+                        this.nodes[i].oldPos.copy(rootPos);
+                    }
+                    this.wasVisible = true;
+                }
+
+                // 1. Lock first two nodes to the real hand joints to establish direction
+                this.nodes[0].pos.copy(rootPos);
+                this.nodes[1].pos.setFromMatrixPosition(nextJoint.matrixWorld);
+                
+                // 2. Verlet Integration (Inertia & Gravity)
+                for (let i = 2; i < TENTACLE_SEGMENTS; i++) {
+                    const node = this.nodes[i];
+                    const velocity = new THREE.Vector3().subVectors(node.pos, node.oldPos);
+                    velocity.multiplyScalar(FRICTION);
+                    
+                    node.oldPos.copy(node.pos);
+                    node.pos.add(velocity);
+                    node.pos.y -= GRAVITY * dt; // Apply gravity
+                    
+                    // Simple floor collision
+                    if (node.pos.y < 0) {
+                        node.pos.y = 0;
+                        node.pos.x = node.oldPos.x; // Friction on floor
+                        node.pos.z = node.oldPos.z;
+                    }
+                }
+
+                // 3. Satisfy Distance Constraints (Springs)
+                // Multiple iterations make the tentacle stiffer
+                for (let iter = 0; iter < 10; iter++) {
+                    for (let i = 0; i < TENTACLE_SEGMENTS - 1; i++) {
+                        const n1 = this.nodes[i];
+                        const n2 = this.nodes[i+1];
+                        
+                        const delta = new THREE.Vector3().subVectors(n2.pos, n1.pos);
+                        const dist = delta.length();
+                        if (dist === 0) continue;
+                        
+                        const diff = (dist - SEGMENT_LENGTH) / dist;
+                        
+                        if (n1.isLocked && !n2.isLocked) {
+                            n2.pos.sub(delta.multiplyScalar(diff));
+                        } else if (!n1.isLocked && !n2.isLocked) {
+                            delta.multiplyScalar(diff * 0.5);
+                            n1.pos.add(delta);
+                            n2.pos.sub(delta);
+                        }
+                    }
+                }
+
+                // 4. Update the 3D Mesh
+                const curve = new THREE.CatmullRomCurve3(this.nodes.map(n => n.pos));
+                updateTentacleGeometry(this.geometry, curve, TENTACLE_SEGMENTS - 1, TENTACLE_RADIAL_SEGMENTS, BASE_RADIUS, TIP_RADIUS);
+            }
+        }
+
+        // --- Main Scene Setup ---
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.01, 20);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.xr.enabled = true;
+        document.body.appendChild(renderer.domElement);
+
+        // Add AR Button requesting hand tracking
+        document.body.appendChild(ARButton.createButton(renderer, { 
+            requiredFeatures: ['hand-tracking'] 
+        }));
+
+        // Hide info panel when AR session starts
+        renderer.xr.addEventListener('sessionstart', () => {
+            document.getElementById('info').style.display = 'none';
+        });
+        renderer.xr.addEventListener('sessionend', () => {
+            document.getElementById('info').style.display = 'block';
+        });
+
+        // Lighting
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+        scene.add(ambientLight);
+        
+        const dirLight = new THREE.DirectionalLight(0xffffff, 2.0);
+        dirLight.position.set(0, 2, 1);
+        scene.add(dirLight);
+
+        // --- Hand Tracking & Tentacle Initialization ---
+        // We get the raw hand controllers. We DO NOT use XRHandModelFactory, 
+        // which naturally hides the default Three.js boxes/spheres.
+        const hands = [renderer.xr.getHand(0), renderer.xr.getHand(1)];
+        scene.add(hands[0]);
+        scene.add(hands[1]);
+
+        const tentacles = [];
+        
+        // Map tentacles to the base and intermediate joints of each finger
+        const fingerConfigs = [
+            { root: 'thumb-phalanx-proximal', next: 'thumb-phalanx-distal' },
+            { root: 'index-finger-phalanx-proximal', next: 'index-finger-phalanx-intermediate' },
+            { root: 'middle-finger-phalanx-proximal', next: 'middle-finger-phalanx-intermediate' },
+            { root: 'ring-finger-phalanx-proximal', next: 'ring-finger-phalanx-intermediate' },
+            { root: 'pinky-finger-phalanx-proximal', next: 'pinky-finger-phalanx-intermediate' }
+        ];
+
+        // Create 5 tentacles for each hand (10 total)
+        for (let i = 0; i < 2; i++) {
+            for (const config of fingerConfigs) {
+                tentacles.push(new Tentacle(scene, config.root, config.next));
+            }
+        }
+
+        // --- Render Loop ---
+        const clock = new THREE.Clock();
+
+        renderer.setAnimationLoop(() => {
+            const dt = Math.min(clock.getDelta(), 0.05); // Cap delta time to prevent physics explosions
+
+            // 1. Update all tentacles
+            for (let i = 0; i < 2; i++) {
+                const hand = hands[i];
+                for (let j = 0; j < 5; j++) {
+                    tentacles[i * 5 + j].update(hand, dt);
+                }
+            }
+
+            // 2. Global Self-Collision between all tentacles
+            // Prevents tentacles from clipping through each other unnaturally
+            const allNodes = tentacles.flatMap(t => t.nodes);
+            for (let i = 0; i < allNodes.length; i++) {
+                for (let j = i + 1; j < allNodes.length; j++) {
+                    const n1 = allNodes[i];
+                    const n2 = allNodes[j];
+                    
+                    const delta = new THREE.Vector3().subVectors(n2.pos, n1.pos);
+                    const distSq = delta.lengthSq();
+                    const minDist = REPULSION_RADIUS * 2;
+                    
+                    if (distSq > 0 && distSq < minDist * minDist) {
+                        const dist = Math.sqrt(distSq);
+                        const diff = (dist - minDist) / dist;
+                        delta.multiplyScalar(diff * 0.5);
+                        
+                        if (!n1.isLocked) n1.pos.add(delta);
+                        if (!n2.isLocked) n2.pos.sub(delta);
+                    }
+                }
+            }
+
+            renderer.render(scene, camera);
+        });
+
+        // Handle window resize
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
